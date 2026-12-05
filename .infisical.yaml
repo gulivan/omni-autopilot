@@ -1,0 +1,7 @@
+version: 1
+general: {}
+secrets-management:
+    project-id: c30f32a5-b7e4-4257-b8ba-ef1b8aa0d9ed
+    default-environment: dev
+    mappings:
+        git-branch-to-environment: {}
