@@ -100,7 +100,7 @@ describe("forecast", () => {
     const { store, user } = setup(10_000);
     const e = estimatePlan(store, user.id, { images: [{ count: 10 }], video: [{ seconds: 30 }] });
     expect(e.lowKop).toBe(e.highKop);
-    expect(e.lowKop).toBe(10 * 400 + 30 * 900);
+    expect(e.lowKop).toBe(10 * 1000 + 30 * 900);
     expect(e.suggestedTopUpKop).toBe(0);
   });
 

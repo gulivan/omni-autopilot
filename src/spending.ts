@@ -1,5 +1,5 @@
 import type { Store } from "./db.ts";
-import { TEXT_TIERS, rub, tierOf } from "./tariffs.ts";
+import { modelSpec, rub } from "./tariffs.ts";
 
 const PERIOD_MS = { hour: 3600e3, day: 86400e3, week: 7 * 86400e3 } as const;
 const PERIOD_LABEL = { hour: "за час", day: "за сутки", week: "за неделю" } as const;
@@ -21,7 +21,7 @@ export function spending(store: Store, userId: string, period: keyof typeof PERI
     return [...m.entries()].sort((a, b) => b[1].kop - a[1].kop);
   };
 
-  const byKind = group((r) => (r.kind === "text" ? TEXT_TIERS[tierOf(r.model)].label : r.kind === "image" ? "изображения" : r.kind === "video" ? "видео" : "аудио"));
+  const byKind = group((r) => (r.kind === "text" ? modelSpec(r.model).label : r.kind === "image" ? "изображения" : r.kind === "video" ? "видео" : "аудио"));
   const bySession = group((r) => r.session_id).slice(0, 5);
 
   // Long sessions get expensive because every step re-reads the context.

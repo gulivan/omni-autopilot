@@ -1,8 +1,9 @@
 import type { Store, UsageRow } from "./db.ts";
-import { TEXT_TIERS, mediaTariff, tierOf, type TextTier } from "./tariffs.ts";
+import { fitToBudget, KIND_LABEL, routeBest, type RoutedSubtask, type Subtask } from "./router.ts";
+import { mediaTariff, modelSpec } from "./tariffs.ts";
 
 export type PlanInput = {
-  text?: { steps: number; model: string }[];
+  text?: { steps: number; model: string; label?: string }[];
   images?: { count: number; quality?: "standard" | "hd" }[];
   video?: { seconds: number; quality?: "standard" | "hd" }[];
   audio?: { minutes: number }[];
@@ -43,22 +44,22 @@ export function stats(values: number[]): StepStats | null {
 
 const MIN_HISTORY = 8;
 
-/** Per-step cost for a tier, from this user's own history when there is enough of it. */
-export function stepCost(store: Store, userId: string, tier: TextTier, sessionId?: string): StepStats & { basis: string } {
+/** Per-step cost for a model, from this user's own history when there is enough of it. */
+export function stepCost(store: Store, userId: string, model: string, sessionId?: string): StepStats & { basis: string } {
+  const spec = modelSpec(model);
   const recent = store.recentTextSteps(userId, 400);
-  const sameTier = recent.filter((r) => tierOf(r.model) === tier);
-  const hist = stats(sameTier.map((r) => r.cost_kop));
+  const same = recent.filter((r) => modelSpec(r.model).id === spec.id);
+  const hist = stats(same.map((r) => r.cost_kop));
 
   let base: StepStats & { basis: string };
   if (hist && hist.n >= MIN_HISTORY) {
-    base = { ...hist, basis: `история: ${hist.n} шагов` };
+    base = { ...hist, basis: `ваша история: ${hist.n} шагов` };
   } else {
-    const d = TEXT_TIERS[tier].defaultStepKop;
-    base = { n: 0, p50: d * 0.8, mean: d, p90: d * 1.8, basis: "средний тариф (мало истории)" };
+    base = { n: 0, ...spec.stepKop, basis: "средняя цена шага по OmniRouter" };
   }
 
   if (sessionId) {
-    const sess = sameTier.filter((r: UsageRow) => r.session_id === sessionId).slice(0, 20);
+    const sess = same.filter((r: UsageRow) => r.session_id === sessionId).slice(0, 20);
     const s = stats(sess.map((r) => r.cost_kop));
     // A running session already carries a large context, so its recent steps
     // are the best predictor of the next ones.
@@ -83,10 +84,9 @@ export function estimatePlan(store: Store, userId: string, plan: PlanInput): Est
 
   for (const t of plan.text ?? []) {
     if (!(t.steps > 0)) continue;
-    const tier = tierOf(t.model);
-    const s = stepCost(store, userId, tier, plan.session_id);
+    const s = stepCost(store, userId, t.model, plan.session_id);
     lines.push({
-      label: `Шаги агента, ${TEXT_TIERS[tier].label}`,
+      label: t.label ?? `Шаги агента, ${modelSpec(t.model).label}`,
       quantity: Math.round(t.steps),
       unit: "шаг",
       lowKop: Math.round(t.steps * s.p50),
@@ -160,4 +160,37 @@ export function runway(store: Store, userId: string, now = new Date()): Runway {
     hoursLeft,
     runsOutAt: new Date(now.getTime() + hoursLeft * 3600e3).toISOString(),
   };
+}
+
+export type AutoPlan = {
+  subtasks: RoutedSubtask[];
+  estimate: Estimate;
+};
+
+export type AutoEstimate = {
+  best: AutoPlan;
+  /** Present when the best plan does not fit the balance: the same work, cheaper models where it hurts least. */
+  budget: AutoPlan | null;
+};
+
+type Media = Pick<PlanInput, "images" | "video" | "audio" | "session_id">;
+
+function planFor(store: Store, userId: string, subtasks: RoutedSubtask[], media: Media): Estimate {
+  return estimatePlan(store, userId, {
+    ...media,
+    text: subtasks.map((s) => ({ steps: s.steps, model: s.model, label: `${s.title} (${KIND_LABEL[s.kind]}) → ${modelSpec(s.model).label}` })),
+  });
+}
+
+/** Model "auto": route each subtask, then offer a plan that fits the balance if the best one does not. */
+export function estimateAuto(store: Store, userId: string, tasks: Subtask[], media: Media = {}): AutoEstimate {
+  const routed = routeBest(tasks);
+  const bestEstimate = planFor(store, userId, routed, media);
+  const best = { subtasks: routed, estimate: bestEstimate };
+  if (bestEstimate.highKop <= bestEstimate.balanceKop) return { best, budget: null };
+
+  const cost = (p: RoutedSubtask[]) => planFor(store, userId, p, media).highKop;
+  const cheaper = fitToBudget(routed, bestEstimate.balanceKop, cost);
+  if (cheaper.every((s, i) => s.model === routed[i]!.model)) return { best, budget: null };
+  return { best, budget: { subtasks: cheaper, estimate: planFor(store, userId, cheaper, media) } };
 }

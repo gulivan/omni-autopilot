@@ -1,5 +1,5 @@
 import type { Store } from "./db.ts";
-import { TEXT_TIERS, mediaTariff, tierOf } from "./tariffs.ts";
+import { mediaTariff, modelSpec } from "./tariffs.ts";
 
 /** Deterministic pseudo-random so the demo history looks the same on every run. */
 function rng(seed: number) {
@@ -12,7 +12,8 @@ function rng(seed: number) {
 
 /** Cost of one agent step: grows with context length inside a session. */
 export function stepCostKop(model: string, stepInSession: number, rand: () => number): number {
-  const base = TEXT_TIERS[tierOf(model)].defaultStepKop;
+  const base = modelSpec(model).stepKop.mean;
+  // Context grows with every step, so later steps cost more.
   const growth = 0.45 + Math.min(2.4, stepInSession / 25);
   return Math.max(5, Math.round(base * growth * (0.75 + rand() * 0.5)));
 }
@@ -21,11 +22,13 @@ export function stepCostKop(model: string, stepInSession: number, rand: () => nu
 export function seedHistory(store: Store, userId: string, now = Date.now()) {
   const rand = rng(42);
   const sessions = [
-    { id: "ses_landing", model: "sonnet", steps: 70, dayOffset: 3, hour: 11 },
-    { id: "ses_refactor", model: "opus", steps: 45, dayOffset: 2, hour: 15 },
-    { id: "ses_tests", model: "haiku", steps: 120, dayOffset: 2, hour: 18 },
-    { id: "ses_api", model: "sonnet", steps: 90, dayOffset: 1, hour: 10 },
-    { id: "ses_bugfix", model: "opus", steps: 30, dayOffset: 1, hour: 16 },
+    { id: "ses_landing", model: "gemini-3.8-flash", steps: 40, dayOffset: 3, hour: 11 },
+    { id: "ses_refactor", model: "claude-opus-5.5", steps: 45, dayOffset: 2, hour: 15 },
+    { id: "ses_tests", model: "deepseek-v4.1-flash", steps: 120, dayOffset: 2, hour: 18 },
+    { id: "ses_review", model: "codex-sol-6.2", steps: 30, dayOffset: 2, hour: 20 },
+    { id: "ses_api", model: "claude-sonnet-5.5", steps: 60, dayOffset: 1, hour: 10 },
+    { id: "ses_audit", model: "glm-5.4", steps: 25, dayOffset: 1, hour: 13 },
+    { id: "ses_bugfix", model: "claude-opus-5.5", steps: 30, dayOffset: 1, hour: 16 },
   ];
   for (const s of sessions) {
     const start = now - s.dayOffset * 86400e3 + (s.hour - 12) * 3600e3;

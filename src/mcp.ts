@@ -5,7 +5,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ActionableError, type Billing, type TopUpMethod } from "./billing.ts";
 import type { Store, User } from "./db.ts";
-import { estimatePlan, runway, type Estimate } from "./forecast.ts";
+import { estimateAuto, estimatePlan, runway, type Estimate } from "./forecast.ts";
+import { COMPLEXITY, modelLabel, TASK_KINDS, type RoutedSubtask } from "./router.ts";
 import { rub } from "./tariffs.ts";
 import { spending } from "./spending.ts";
 
@@ -88,11 +89,22 @@ export function buildMcpServer(store: Store, billing: Billing, user: User): McpS
     {
       title: "Оценить стоимость задачи",
       description:
-        "Прогноз стоимости задачи до её начала: шаги агента по истории этого пользователя плюс медиа по тарифу. Возвращает диапазон, долю задачи, которую покрывает баланс, и рекомендуемую сумму пополнения.",
+        "Прогноз стоимости задачи до её начала: шаги агента по истории пользователя плюс медиа по тарифу. Лучше передать subtasks: тогда модель auto подберёт модель под каждую подзадачу, а если баланса не хватает, предложит план дешевле. Возвращает диапазон, долю задачи, которую покрывает баланс, и сумму пополнения.",
       inputSchema: {
-        steps: z.number().int().min(0).max(5000).optional().describe("Сколько шагов агента (запросов к модели) займёт задача"),
-        model: z.string().max(80).optional().describe("Модель для этих шагов"),
-        economy_steps: z.number().int().min(0).max(5000).optional().describe("Шаги субагентов на экономной модели"),
+        subtasks: z
+          .array(
+            z.object({
+              title: z.string().max(60),
+              kind: z.enum(TASK_KINDS).describe("code, review, text, security, translation или general"),
+              complexity: z.enum(COMPLEXITY),
+              steps: z.number().int().min(1).max(3000).describe("Сколько запросов к модели займёт подзадача"),
+            }),
+          )
+          .max(20)
+          .optional()
+          .describe("Разбивка задачи для модели auto"),
+        steps: z.number().int().min(0).max(5000).optional().describe("Если без разбивки: сколько шагов агента"),
+        model: z.string().max(80).optional().describe("Если без разбивки: на какой модели"),
         images: z.number().int().min(0).max(500).optional(),
         image_quality: z.enum(["standard", "hd"]).optional(),
         video_seconds: z.number().min(0).max(3600).optional(),
@@ -103,37 +115,73 @@ export function buildMcpServer(store: Store, billing: Billing, user: User): McpS
     },
     (a) =>
       guarded(() => {
-        const plan = {
-          text: [
-            ...(a.steps ? [{ steps: a.steps, model: a.model ?? "standard" }] : []),
-            ...(a.economy_steps ? [{ steps: a.economy_steps, model: "economy-haiku" }] : []),
-          ],
+        const media = {
           images: a.images ? [{ count: a.images, quality: a.image_quality }] : [],
           video: a.video_seconds ? [{ seconds: a.video_seconds, quality: a.video_quality }] : [],
           audio: a.audio_minutes ? [{ minutes: a.audio_minutes }] : [],
           session_id: a.session_id,
         };
-        const e = estimatePlan(store, user.id, plan);
+
+        if (a.subtasks?.length) {
+          const auto = estimateAuto(store, user.id, a.subtasks, media);
+          const e = auto.best.estimate;
+          lastEstimate.set(user.id, { estimate: e, at: Date.now() });
+          const allTop = estimatePlan(store, user.id, {
+            ...media,
+            text: a.subtasks.map((t) => ({ steps: t.steps, model: "claude-opus-5.5" })),
+          });
+          const pct = Math.round(e.coverage * 100);
+          const out = [
+            "План auto (лучшее качество):",
+            ...e.lines.map(lineText),
+            `Итого: ${rub(e.lowKop)}–${rub(e.highKop)}, ожидаемо ${rub(e.midKop)}. Если всё делать на Opus 5.5: ≈ ${rub(allTop.midKop)}.`,
+            `Баланс: ${rub(e.balanceKop)}.`,
+          ];
+          if (e.suggestedTopUpKop === 0) out.push("Баланса хватает на весь план. Используйте эти модели для подзадач.");
+          else {
+            out.push(`Баланса хватит примерно на ${pct}% плана. Чтобы хватило даже по верхней оценке, пополните на ${rub(e.suggestedTopUpKop)} (request_top_up без суммы).`);
+            if (auto.budget) {
+              const b = auto.budget.estimate;
+              const changes = auto.budget.subtasks
+                .map((s, i) => (s.model !== auto.best.subtasks[i]!.model ? `${s.title}: ${modelLabel(auto.best.subtasks[i]!.model)} → ${modelLabel(s.model)}` : null))
+                .filter(Boolean);
+              out.push(
+                "",
+                `План в рамках баланса: ${rub(b.lowKop)}–${rub(b.highKop)}${b.highKop <= b.balanceKop ? ", укладывается" : `, покрывает ≈ ${Math.round(b.coverage * 100)}%`}. Замены: ${changes.join("; ")}.`,
+                "Спросите пользователя: пополнить и делать лучший план или продолжить дешевле без оплаты.",
+              );
+            }
+          }
+          return reply(out.join("\n"), {
+            mode: "auto",
+            best: planData(auto.best.subtasks, e),
+            budget: auto.budget ? planData(auto.budget.subtasks, auto.budget.estimate) : null,
+            all_top_model_rub: allTop.midKop / 100,
+            balance_rub: e.balanceKop / 100,
+            suggested_top_up_rub: e.suggestedTopUpKop / 100,
+          });
+        }
+
+        const e = estimatePlan(store, user.id, {
+          ...media,
+          text: a.steps ? [{ steps: a.steps, model: a.model ?? "claude-sonnet-5.5" }] : [],
+        });
         if (e.lines.length === 0)
-          throw new ActionableError("Опишите задачу: укажите steps и model, и/или images, video_seconds, audio_minutes.");
+          throw new ActionableError("Опишите задачу: передайте subtasks (лучше) или steps и model, и/или images, video_seconds, audio_minutes.");
         lastEstimate.set(user.id, { estimate: e, at: Date.now() });
         const pct = Math.round(e.coverage * 100);
         const text = [
-          ...e.lines.map((l) => `• ${l.label}: ${l.quantity} ${plural(l.quantity, l.unit)} — ${rub(l.lowKop)}${l.highKop !== l.lowKop ? `–${rub(l.highKop)}` : ""} (${l.basis})`),
+          ...e.lines.map(lineText),
           `Итого: ${rub(e.lowKop)}–${rub(e.highKop)}, ожидаемо ${rub(e.midKop)}. Баланс: ${rub(e.balanceKop)}.`,
           e.suggestedTopUpKop > 0
-            ? `Баланса хватит примерно на ${pct}% задачи. Не хватает ${rub(e.shortfallLowKop)}–${rub(e.shortfallHighKop)}. Предложите пользователю пополнить на ${rub(e.suggestedTopUpKop)}: request_top_up без суммы возьмёт её отсюда и разобьёт счёт по статьям.`
+            ? `Баланса хватит примерно на ${pct}% задачи. Не хватает ${rub(e.shortfallLowKop)}–${rub(e.shortfallHighKop)}. Предложите пользователю пополнить на ${rub(e.suggestedTopUpKop)}: request_top_up без суммы возьмёт её отсюда и разобьёт счёт по статьям. Или передайте subtasks, чтобы модель auto подобрала план дешевле.`
             : "Баланса хватает на всю задачу с запасом.",
         ].join("\n");
         return reply(text, {
-          low_rub: e.lowKop / 100,
-          expected_rub: e.midKop / 100,
-          high_rub: e.highKop / 100,
+          mode: "single",
+          ...planData([], e),
           balance_rub: e.balanceKop / 100,
-          coverage_percent: pct,
-          shortfall_rub: [e.shortfallLowKop / 100, e.shortfallHighKop / 100],
           suggested_top_up_rub: e.suggestedTopUpKop / 100,
-          lines: e.lines.map((l) => ({ ...l, lowKop: undefined, midKop: undefined, highKop: undefined, low_rub: l.lowKop / 100, high_rub: l.highKop / 100 })),
         });
       }),
   );
@@ -252,4 +300,28 @@ function plural(n: number, unit: string): string {
   if (m10 === 1 && m100 !== 11) return "шаг";
   if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return "шага";
   return "шагов";
+}
+
+function lineText(l: Estimate["lines"][number]): string {
+  const range = l.highKop !== l.lowKop ? `${rub(l.lowKop)}–${rub(l.highKop)}` : rub(l.lowKop);
+  return `• ${l.label}: ${l.quantity} ${plural(l.quantity, l.unit)} — ${range} (${l.basis})`;
+}
+
+function planData(subtasks: RoutedSubtask[], e: Estimate) {
+  return {
+    subtasks: subtasks.map((s, i) => ({
+      title: s.title,
+      kind: s.kind,
+      complexity: s.complexity,
+      steps: s.steps,
+      model: s.model,
+      low_rub: (e.lines[i]?.lowKop ?? 0) / 100,
+      high_rub: (e.lines[i]?.highKop ?? 0) / 100,
+    })),
+    media: e.lines.slice(subtasks.length).map((l) => ({ item: l.label, quantity: l.quantity, unit: l.unit, rub: l.lowKop / 100 })),
+    low_rub: e.lowKop / 100,
+    expected_rub: e.midKop / 100,
+    high_rub: e.highKop / 100,
+    coverage_percent: Math.round(e.coverage * 100),
+  };
 }
