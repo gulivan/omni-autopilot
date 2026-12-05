@@ -7,7 +7,7 @@ import { ActionableError, type Billing, type TopUpMethod } from "./billing.ts";
 import type { Store, User } from "./db.ts";
 import { estimateAuto, estimatePlan, runway, type Estimate } from "./forecast.ts";
 import { COMPLEXITY, modelLabel, TASK_KINDS, type RoutedSubtask } from "./router.ts";
-import { rub } from "./tariffs.ts";
+import { modelSpec, rub } from "./tariffs.ts";
 import { spending } from "./spending.ts";
 
 const lastEstimate = new Map<string, { estimate: Estimate; at: number }>();
@@ -71,7 +71,7 @@ export function buildMcpServer(store: Store, billing: Billing, user: User): McpS
             : "Автопополнение выключено.",
         ];
         if (pending.length) lines.push(`Ждут оплаты: ${pending.map((p) => `${rub(p.amount_kop)} (${p.id})`).join(", ")}.`);
-        if (low) lines.push("Баланса мало. Переведите второстепенные шаги и субагентов на экономную модель и предложите пользователю пополнение.");
+        if (low) lines.push("Баланса мало. Предложите пользователю пополнение. Если он работает в режиме auto, второстепенные шаги и субагентов можно перевести на экономную модель; модель, которую пользователь выбрал сам, без его согласия не меняйте.");
         return reply(lines.join("\n"), {
           balance_rub: u.balance_kop / 100,
           spent_last_hour_rub: r.spentLastHourKop / 100,
@@ -170,12 +170,26 @@ export function buildMcpServer(store: Store, billing: Billing, user: User): McpS
           throw new ActionableError("Опишите задачу: передайте subtasks (лучше) или steps и model, и/или images, video_seconds, audio_minutes.");
         lastEstimate.set(user.id, { estimate: e, at: Date.now() });
         const pct = Math.round(e.coverage * 100);
+        // The user picked the model; keep it. A cheaper option is only offered, never applied.
+        const chosen = a.model ? modelSpec(a.model) : null;
+        const alt =
+          a.steps && chosen && chosen.tier === "frontier"
+            ? estimatePlan(store, user.id, { ...media, text: [{ steps: a.steps, model: "claude-sonnet-5.5" }] })
+            : null;
         const text = [
           ...e.lines.map(lineText),
           `Итого: ${rub(e.lowKop)}–${rub(e.highKop)}, ожидаемо ${rub(e.midKop)}. Баланс: ${rub(e.balanceKop)}.`,
           e.suggestedTopUpKop > 0
-            ? `Баланса хватит примерно на ${pct}% задачи. Не хватает ${rub(e.shortfallLowKop)}–${rub(e.shortfallHighKop)}. Предложите пользователю пополнить на ${rub(e.suggestedTopUpKop)}: request_top_up без суммы возьмёт её отсюда и разобьёт счёт по статьям. Или передайте subtasks, чтобы модель auto подобрала план дешевле.`
+            ? `Баланса хватит примерно на ${pct}% задачи. Не хватает ${rub(e.shortfallLowKop)}–${rub(e.shortfallHighKop)}. Предложите пользователю пополнить на ${rub(e.suggestedTopUpKop)}: request_top_up без суммы возьмёт её отсюда и разобьёт счёт по статьям.`
             : "Баланса хватает на всю задачу с запасом.",
+          ...(chosen
+            ? [
+                `Модель ${chosen.label} выбрал пользователь: не меняйте её без его согласия.` +
+                  (e.suggestedTopUpKop > 0
+                    ? ` Можно предложить альтернативу: ${alt ? `та же работа на Sonnet 5.5 ≈ ${rub(alt.midKop)}, или ` : ""}разбивка через auto (передайте subtasks), где сильная модель остаётся только на сложных частях.`
+                    : ""),
+              ]
+            : []),
         ].join("\n");
         return reply(text, {
           mode: "single",
